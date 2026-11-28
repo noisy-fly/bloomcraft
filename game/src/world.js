@@ -1,6 +1,4 @@
-// Bloomcraft world: seeds grow into blocks — plant one and it sprouts into wood, leaf, stone or
-// crystal; six Starbloom seeds hide on the grass, and one planted on the centre altar grows a
-// Starbloom. The 64x64 plate floats on a tapered stone underside, generated from a fixed seed.
+// Bloomcraft: seeds grow into blocks. Plant a seed and it sprouts through 4 stages, then becomes wood/leaf/stone/crystal or a Starbloom.
 
 import THREE from 'three';
 
@@ -66,6 +64,11 @@ export class World {
       roughness: 0.95,
       metalness: 0.0,
     });
+
+    // sprouts and progress bars for growing seeds
+    this.sproutMeshes = new Map();
+    this.progressBarMeshes = new Map();
+    this.grownParticles = new Map();  // grownAt key -> { timer, particles }
 
     this.generateIsland();
     this.rebuild();
@@ -318,6 +321,26 @@ export class World {
         this.growing.delete(key);
         this.blocks.set(key, { type: b.grownTo || BLOCK_TYPES.leaf });
         this.dirty = true;
+
+        // spawn particle burst
+        this.spawnGrowParticles(key, b.grownTo);
+
+        // play chime
+        this.playGrowChime();
+      }
+    }
+
+    // update and cleanup grown particles
+    for (const [key, data] of [...this.grownParticles]) {
+      data.timer -= dt;
+      if (data.timer <= 0) {
+        // remove particle meshes
+        data.particles.forEach(p => {
+          this.group.remove(p);
+          p.geometry.dispose();
+          p.material.dispose();
+        });
+        this.grownParticles.delete(key);
       }
     }
 
@@ -333,9 +356,64 @@ export class World {
       this.mesh.geometry.dispose();
       this.mesh = null;
     }
+    this.sproutMeshes.clear();
+  this.progressBarMeshes.clear();
+    this.grownParticles.clear();
     this.generateIsland();
     this.dirty = false;
     this.rebuild();
+  }
+
+  /** Spawn a particle burst when a seed finishes growing. */
+  spawnGrowParticles(cell, grownTo) {
+    const key = this.key(cell.x, cell.y, cell.z);
+    const particles = [];
+    const colors = [0xff0000, 0xffff00, 0x00ff00];
+    const rng = mulberry32(cell.x * 1000 + cell.y * 100 + cell.z);
+
+    for (let i = 0; i < 6; i++) {
+      const angle = (i / 6) * Math.PI * 2 + rng() * 0.5;
+      const speed = 0.3 + rng() * 0.4;
+      const vel = [Math.cos(angle) * speed, 0.5 + rng() * 0.5, Math.sin(angle) * speed];
+      const size = 0.08 + rng() * 0.12;
+      const color = colors[Math.floor(rng() * 3)];
+      const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(size, size, size),
+        new THREE.MeshBasicMaterial({ color })
+      );
+      mesh.position.set(cell.x + 0.5, cell.y + 0.5, cell.z + 0.5);
+      this.group.add(mesh);
+      particles.push({ mesh, vel, t: 0, maxT: 1.2 + rng() * 0.4 });
+    }
+    this.grownParticles.set(key, { timer: 2.0, particles });
+  }
+
+  /** Play a chime when a seed finishes growing. */
+  playGrowChime() {
+    if (!this.audioCtx) {
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (Ctx) this.audioCtx = new Ctx();
+      } catch {
+        this.audioCtx = null;
+      }
+    }
+    if (!this.audioCtx) return;
+    try {
+      const ctx = this.audioCtx;
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(523, now); // C5
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.0, now + 0.5);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.5);
+    } catch {
+      // never break the game
+    }
   }
 
   // ------------------------------------------------------------------ rendering
@@ -412,7 +490,7 @@ export class World {
     geometry.computeVertexNormals();
     geometry.computeBoundingSphere();
 
-    if (this.mesh) {
+        if (this.mesh) {
       this.mesh.geometry.dispose();
       this.mesh.geometry = geometry;
     } else {
@@ -420,6 +498,92 @@ export class World {
       this.mesh.castShadow = true;
       this.mesh.receiveShadow = true;
       this.group.add(this.mesh);
+    }
+
+    // add sprout meshes and progress bars for growing seeds
+    this.addSproutsAndBars();
+  }
+
+  /** Add sprout mesh and progress bar above each growing seed. */
+  addSproutsAndBars() {
+    // remove old sprout/progress meshes not associated with current blocks
+    const currentSproutKeys = new Set();
+    const currentBarKeys = new Set();
+
+    for (const [key, b] of this.blocks) {
+      if (b.stage !== undefined && b.stage < 3) {
+        currentSproutKeys.add(key);
+        currentBarKeys.add(key);
+      }
+    }
+
+    // remove sprout meshes that are no longer needed
+    for (const [key, mesh] of [...this.sproutMeshes]) {
+      if (!currentSproutKeys.has(key)) {
+        this.group.remove(mesh);
+        mesh.geometry.dispose();
+        mesh.material.dispose();
+        this.sproutMeshes.delete(key);
+      }
+    }
+    // remove progress bar meshes that are no longer needed
+    for (const [key, mesh] of [...this.progressBarMeshes]) {
+      if (!currentBarKeys.has(key)) {
+        this.group.remove(mesh);
+        mesh.geometry.dispose();
+        mesh.material.dispose();
+        this.progressBarMeshes.delete(key);
+      }
+    }
+
+    // add/update sprout meshes and progress bars for current growing seeds
+    for (const [key, b] of this.blocks) {
+      if (b.stage === undefined || b.stage >= 3) continue;
+
+      currentSproutKeys.delete(key);
+      currentBarKeys.delete(key);
+
+      const parts = key.split(',');
+      const x = +parts[0];
+      const y = +parts[1];
+      const z = +parts[2];
+
+      const stage = b.stage; // 0, 1, 2, or 3
+      const growTime = b.growTime || 2.2;
+      const progress = Math.min(1, b.t / growTime);
+
+      // create sprout mesh - a small green cube that scales through stages
+      const s = 0.34 + stage * 0.2; // base size per stage
+      const cx = x + 0.5, cz = z + 0.5;
+      const sproutGeom = new THREE.BoxGeometry(s * 0.8, s * 1.2, s * 0.8);
+      const sproutColor = new THREE.Color(0xb6e86a);
+      const targetColor = new THREE.Color(b.grownTo?.color ?? 0xffffff);
+      const lerpColor = sproutColor.clone().lerp(targetColor, stage / 3);
+      const sprout = new THREE.Mesh(sproutGeom, new THREE.MeshBasicMaterial({ color: lerpColor.getHex(), transparent: true, opacity: 0.9 }));
+      sprout.position.set(cx - s * 0.4, y + s * 0.65, cz);
+      this.group.add(sprout);
+      this.sproutMeshes.set(key, sprout);
+
+      // create progress bar - a thin colored quad above the sprout
+      const barWidth = s * 0.6;
+      const barHeight = 0.04;
+      const barDepth = 0.02;
+      const barGeo = new THREE.BoxGeometry(barWidth, barHeight, barDepth);
+      const barColor = new THREE.Color(0xffe066); // gold color
+      const bar = new THREE.Mesh(barGeo, new THREE.MeshBasicMaterial({ color: barColor.getHex(), transparent: true, opacity: 0.8 }));
+      bar.position.set(cx, y + s * 0.95, cz);
+      // scale bar width to show progress
+      bar.scale.x = progress; // will be updated each frame
+      this.group.add(bar);
+      this.progressBarMeshes.set(key, bar);
+    }
+
+    // remove any remaining old meshes
+    for (const key of currentSproutKeys) {
+      this.sproutMeshes.delete(key);
+    }
+    for (const key of currentBarKeys) {
+      this.progressBarMeshes.delete(key);
     }
   }
 }

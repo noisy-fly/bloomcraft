@@ -170,10 +170,11 @@ function showWin() {
 function updateHUD() {
   $('seedsPanel').textContent = `Starbloom seeds: ${world.seedsFound} / 6`;
   $('plantedPanel').textContent = `Planted on the altar: ${world.seedsPlanted} / 6`;
-  $('goalPanel').textContent =
-    world.seedsFound >= 6 && world.seedsPlanted < 6
-      ? 'Goal: plant the Starbloom seeds on the summit altar'
-      : 'Goal: collect the 6 hidden Starbloom seeds';
+
+  // twist HUD lines
+  $('seedsPanel').textContent = `Seeds planted: ${world.seedsPlanted} / 6`;
+  const grownCount = world.blocks.size - world.seedsPlanted; // approximate grown blocks
+  $('goalPanel').textContent = `Grown into blocks: ${Math.floor(grownCount)}`;
 
   const inv = $('inventoryPanel');
   const counts = [
@@ -196,6 +197,16 @@ function animate() {
   requestAnimationFrame(animate);
 
   const dt = Math.min(clock.getDelta(), 0.05);
+
+  // update progress bar scales for growing seeds
+  for (const [key, bar] of [...world.progressBarMeshes]) {
+    const b = world.blocks.get(key);
+    if (b && b.stage !== undefined && b.stage < 3) {
+      const growTime = b.growTime || 2.2;
+      const progress = Math.min(1, b.t / growTime);
+      bar.scale.x = progress;
+    }
+  }
 
   if (state === 'title') {
     frameTitleCamera(dt);
