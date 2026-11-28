@@ -1,3 +1,7 @@
+// Bloomcraft world: seeds grow into blocks — plant one and it sprouts into wood, leaf, stone or
+// crystal; six Starbloom seeds hide on the grass, and one planted on the centre altar grows a
+// Starbloom. The 64x64 plate floats on a tapered stone underside, generated from a fixed seed.
+
 import THREE from 'three';
 
 export const BLOCK_TYPES = {
@@ -266,6 +270,7 @@ export class World {
       return null;
     }
 
+    // A planted seed grows through stages 0-3 over growTime seconds, then becomes its grownTo block.
     const key = this.key(cell.x, cell.y, cell.z);
 
     if (this.isAltar(cell) && this.inventory.starbloom > 0) {
