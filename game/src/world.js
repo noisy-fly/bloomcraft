@@ -1,396 +1,422 @@
+import THREE from 'three';
+
+export const BLOCK_TYPES = {
+  air:         { id: 0, name: 'air',         solid: false },
+  soil:        { id: 1, name: 'soil',        solid: true, color: 0x8b6a44 },
+  grass:       { id: 2, name: 'grass',       solid: true, color: 0x6cbf3f },
+  wood:        { id: 3, name: 'wood',        solid: true, color: 0xa87c46 },
+  stone:       { id: 4, name: 'stone',       solid: true, color: 0x97a1ab },
+  crystal:     { id: 5, name: 'crystal',     solid: true, color: 0x86d8ff },
+  leaf:        { id: 6, name: 'leaf',        solid: true, color: 0x3f9f4a },
+  starbloom:   { id: 7, name: 'starbloom',   solid: true, color: 0xffd34d },
+  bloomSeed:   { id: 8, name: 'bloomSeed',   solid: false, color: 0xbfe36b },
+  starbloomSeed: { id: 9, name: 'starbloomSeed', solid: false, color: 0xffe066 },
+};
+
+const EYE_HEIGHT = 1.62;
+
+// Unit cube faces, wound counter-clockwise as seen from outside.
+const FACES = [
+  { dir: [ 1, 0, 0], shade: 0.86, v: [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]] },
+  { dir: [-1, 0, 0], shade: 0.86, v: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]] },
+  { dir: [ 0, 1, 0], shade: 1.0,  v: [[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]] },
+  { dir: [ 0,-1, 0], shade: 0.5,  v: [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]] },
+  { dir: [ 0, 0, 1], shade: 0.72, v: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]] },
+  { dir: [ 0, 0,-1], shade: 0.72, v: [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]] },
+];
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 export class World {
-  constructor(scene, seaLevel) {
+  constructor(scene, seaLevel = 8) {
     this.scene = scene;
     this.seaLevel = seaLevel;
-    this.size = WORLD_SIZE;
-    this.blocks = new Map(); // key: "x,y,z" -> block data
-    this.grid = {};
-    this.pendingGrows = [];
-    this.blockMeshes = new Map();
-    this.groundLevel = 2; // tracked ground y-level
-    this.createBlockMeshes();
+    this.size = 64;
+    this.center = this.size / 2;
+
+    this.blocks = new Map();   // "x,y,z" -> { type, stage?, t?, grownTo?, loose? }
+    this.tops = new Map();     // "x,z" -> top grass y
+    this.growing = new Set();  // keys of seeds currently growing
+
+    this.inventory = { wood: 0, stone: 0, crystal: 0, leaf: 0, starbloom: 0 };
+    this.seedsFound = 0;
+    this.seedsPlanted = 0;
+
+    this.altarY = 0;
+    this.dirty = true;
+    this.mesh = null;
+
+    this.group = new THREE.Group();
+    scene.add(this.group);
+    this.material = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      flatShading: true,
+      roughness: 0.95,
+      metalness: 0.0,
+    });
+
     this.generateIsland();
-
-    // Initialize sound context
-    this.initSoundContext();
+    this.rebuild();
   }
 
-  initSoundContext() {
-    // Ensure WebAudio context is running
-    try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
-      // Create a single oscillator we can reuse
-      this.soundCtx = ctx;
-    } catch (e) {
-      this.soundCtx = null;
-    }
-  }
-
-  playSound(type) {
-    if (!this.soundCtx) return;
-    try {
-      const oscillator = this.soundCtx.createOscillator();
-      const gainNode = this.soundCtx.createGain();
-
-      const typeMap = {
-        plant: { freq: 440, type: 'sine' },
-        grow: { freq: 392, type: 'triangle' },
-        harvest: { freq: 523, type: 'square' },
-        place: { freq: 349, type: 'sine' },
-        win: { freq: 523, type: 'sine' }
-      };
-
-      const td = typeMap[type] || typeMap.plant;
-      oscillator.type = td.type;
-      oscillator.frequency.value = td.freq;
-      oscillator.connect(gainNode).connect(this.soundCtx.destination);
-      oscillator.start();
-
-      gainNode.gain.setTargetAtTime(0.1, this.soundCtx.currentTime, 0.05);
-      gainNode.gain.exponentialRampToValueAtTime(0.001, this.soundCtx.currentTime + 0.1);
-    } catch (e) {
-      // Sound failed silently
-    }
-  }
-
-  // ... rest of world methods stay the same, but I'll rewrite the key parts
-
-  key(x, y, z) {
-    return `${x},${y},${z}`;
-  }
+  key(x, y, z) { return x + ',' + y + ',' + z; }
 
   getBlock(x, y, z) {
-    if (x < 0 || x >= this.size || z < 0 || z >= this.size || y < 0) return BLOCK_TYPES.air;
-    const k = this.key(x, y, z);
-    return this.blocks.get(k) || BLOCK_TYPES.air;
+    if (y < 0) return { type: BLOCK_TYPES.air };
+    return this.blocks.get(this.key(x, y, z)) || { type: BLOCK_TYPES.air };
   }
 
-  setBlock(x, y, z, blockType) {
-    if (x < 0 || x >= this.size || z < 0 || z >= this.size || y < 0) return;
-    const k = this.key(x, y, z);
-    this.blocks.set(k, { type: blockType });
-    this.grid[k] = true;
-    this.updateMesh(x, y, z);
+  isSolid(x, y, z) {
+    const b = this.blocks.get(this.key(x, y, z));
+    return !!b && b.type.solid === true;
   }
 
-  // Block type definitions
-  static get BLOCK_TYPES() { return BLOCK_TYPES; }
+  setRaw(x, y, z, type) {
+    if (y < 0) return;
+    this.blocks.set(this.key(x, y, z), { type });
+  }
 
-  // Generate a floating island with soil, grass, trees, seeds, water pools
+  // ---------------------------------------------------------------- generation
+
   generateIsland() {
-    const half = Math.floor(this.size / 2);
-
-    // Reset all
     this.blocks.clear();
-    this.grid = {};
-    this.blockMeshes.forEach((mesh, key) => {
-      this.scene.remove(mesh);
-      mesh.geometry.dispose();
-      mesh.material.dispose();
-    });
-    this.blockMeshes.clear();
+    this.growing.clear();
+    this.tops.clear();
+    this.inventory = { wood: 0, stone: 0, crystal: 0, leaf: 0, starbloom: 0 };
+    this.seedsFound = 0;
+    this.seedsPlanted = 0;
 
-    // Create floating island base
+    const c = this.center;
+    const rng = mulberry32(1337);
+
     for (let x = 0; x < this.size; x++) {
       for (let z = 0; z < this.size; z++) {
-        const dx = x - half;
-        const dz = z - half;
-        const dist = Math.sqrt(dx * dx + dz * dz);
+        const dx = x + 0.5 - c;
+        const dz = z + 0.5 - c;
+        const dist = Math.hypot(dx, dz);
+        const angle = Math.atan2(dz, dx);
+        const edge = 20 + Math.sin(angle * 3) * 2.4 + Math.sin(angle * 7 + 1.2) * 1.4;
+        if (dist > edge) continue;
 
-        // Island rim at ~30-40 from center
-        if (dist > 25 && dist < 35) {
-          for (let y = 6; y <= 10; y++) {
-            this.setBlock(x, y, z, BLOCK_TYPES.soil);
-          }
-          this.setBlock(x, 11, z, BLOCK_TYPES.grass);
-        }
+        const top = 9 + Math.round(Math.sin(x * 0.22) * 1.1 + Math.cos(z * 0.19) * 1.1);
+        for (let y = 4; y < top; y++) this.setRaw(x, y, z, BLOCK_TYPES.soil);
+        this.setRaw(x, top, z, BLOCK_TYPES.grass);
+
+        // tapered rocky underside, thickest at the middle
+        const depth = Math.round((1 - dist / edge) * 4);
+        for (let y = Math.max(0, 4 - depth); y < 4; y++) this.setRaw(x, y, z, BLOCK_TYPES.stone);
+
+        this.tops.set(x + ',' + z, top);
       }
     }
 
-    // Create central high point
-    for (let x = half - 10; x <= half + 10; x++) {
-      for (let z = half - 10; z <= half + 10; z++) {
-        if (x >= 0 && x < this.size && z >= 0 && z < this.size) {
-          const y = 8 + Math.floor(Math.sin(x * 0.3) * Math.cos(z * 0.3) * 3);
-          for (let yy = 8; yy <= Math.max(y, 8); yy++) {
-            this.setBlock(x, yy, z, BLOCK_TYPES.soil);
-          }
-          const topY = Math.max(y, 8) + 1;
-          this.setBlock(x, topY, z, BLOCK_TYPES.grass);
-        }
+    this.growTrees(rng);
+    this.buildAltar();
+    this.scatterSeeds(rng);
+  }
+
+  growTrees(rng) {
+    const c = this.center;
+    let planted = 0;
+    for (let tries = 0; tries < 300 && planted < 5; tries++) {
+      const x = 8 + Math.floor(rng() * (this.size - 16));
+      const z = 8 + Math.floor(rng() * (this.size - 16));
+      const top = this.tops.get(x + ',' + z);
+      if (top === undefined) continue;
+      if (Math.hypot(x - c, z - c) < 9) continue;
+      if (this.blocks.has(this.key(x, top + 1, z))) continue;
+
+      for (let i = 1; i <= 3; i++) this.setRaw(x, top + i, z, BLOCK_TYPES.wood);
+      const canopy = [[0, 4, 0], [1, 4, 0], [-1, 4, 0], [0, 4, 1], [0, 4, -1], [0, 5, 0]];
+      for (const [ox, oy, oz] of canopy) this.setRaw(x + ox, top + oy, z + oz, BLOCK_TYPES.leaf);
+      planted++;
+    }
+  }
+
+  buildAltar() {
+    const cx = Math.floor(this.center);
+    const cz = Math.floor(this.center);
+
+    let baseTop = 0;
+    for (let x = cx - 2; x <= cx + 2; x++) {
+      for (let z = cz - 2; z <= cz + 2; z++) {
+        const top = this.tops.get(x + ',' + z);
+        if (top !== undefined) baseTop = Math.max(baseTop, top);
       }
     }
 
-    // Create water pools around the edges
-    for (let i = 0; i < 3; i++) {
-      const px = Math.floor(Math.random() * (this.size - 20) + 10);
-      const pz = Math.floor(Math.random() * (this.size - 20) + 10);
-      const py = 4;
-      for (let x = px; x < px + 6; x++) {
-        for (let z = pz; z < pz + 6; z++) {
-          if (x >= 0 && x < this.size && z >= 0 && z < this.size) {
-            for (let y = py; y <= 8; y++) {
-              this.setBlock(x, y, z, BLOCK_TYPES.air);
-            }
-          }
-        }
-      }
+    this.altarY = baseTop + 1;
+    for (let x = cx - 2; x <= cx + 2; x++) {
+      for (let z = cz - 2; z <= cz + 2; z++) this.setRaw(x, this.altarY, z, BLOCK_TYPES.soil);
     }
-
-    // Scatter seeds around the island
-    this.scatterSeeds();
-
-    // Generate trees
-    this.generateTrees();
-
-    // Create altar at the summit
-    this.createAltar();
-  }
-
-  scatterSeeds() {
-    const half = Math.floor(this.size / 2);
-    const numStarbloomSeeds = 6;
-
-    // Place Starbloom seeds hidden around the island (for the win condition)
-    for (let i = 0; i < numStarbloomSeeds; i++) {
-      let placed = false;
-      let attempts = 0;
-      while (!placed && attempts < 20) {
-        const x = Math.floor(Math.random() * (this.size - 30) + 5);
-        const z = Math.floor(Math.random() * (this.size - 30) + 5);
-        const y = 6;
-        const k = this.key(x, y, z);
-        if (!this.blocks.has(k)) {
-          this.setBlock(x, y, z, { type: BLOCK_TYPES.starbloom, stage: 0, isSeed: true });
-          placed = true;
-        }
-        attempts++;
-      }
+    // glowing corner stones
+    for (const [ox, oz] of [[-2, -2], [2, -2], [-2, 2], [2, 2]]) {
+      this.setRaw(cx + ox, this.altarY + 1, cz + oz, BLOCK_TYPES.crystal);
     }
   }
 
-  generateTrees() {
-    const numTrees = 3;
-    for (let t = 0; t < numTrees; t++) {
-      const tx = Math.floor(Math.random() * (this.size - 20) + 8);
-      const tz = Math.floor(Math.random() * (this.size - 20) + 8);
-      const ty = 6;
+  scatterSeeds(rng) {
+    const c = this.center;
+    const spots = [];
+    const keys = [...this.tops.keys()];
 
-      // Trunk (wood)
-      for (let y = 0; y < 4; y++) {
-        this.setBlock(tx, ty + y, tz, BLOCK_TYPES.wood);
-      }
+    // deterministic shuffle so the layout is stable between loads
+    for (let i = keys.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [keys[i], keys[j]] = [keys[j], keys[i]];
+    }
 
-      // Leaves (simple 2x2 cube above)
-      this.setBlock(tx, ty + 4, tz, BLOCK_TYPES.leaf);
-      this.setBlock(tx + 1, ty + 4, tz, BLOCK_TYPES.leaf);
-      this.setBlock(tx, ty + 4, tz + 1, BLOCK_TYPES.leaf);
-      this.setBlock(tx + 1, ty + 4, tz + 1, BLOCK_TYPES.leaf);
+    for (const k of keys) {
+      if (spots.length >= 6) break;
+      const [x, z] = k.split(',').map(Number);
+      if (Math.hypot(x - c, z - c) < 8) continue;
+      const top = this.tops.get(k);
+      if (this.blocks.has(this.key(x, top + 1, z))) continue;
+      spots.push([x, top + 1, z]);
+    }
+
+    for (const [x, y, z] of spots) {
+      this.blocks.set(this.key(x, y, z), {
+        type: BLOCK_TYPES.starbloomSeed,
+        stage: 0,
+        t: 0,
+        loose: true,
+      });
     }
   }
 
-  createAltar() {
-    const half = Math.floor(this.size / 2);
-    // Altar platform
-    for (let x = half - 2; x <= half + 2; x++) {
-      for (let z = half - 2; z <= half + 2; z++) {
-        if (x >= 0 && x < this.size && z >= 0 && z < this.size) {
-          this.setBlock(x, 12, z, BLOCK_TYPES.soil);
-        }
-      }
+  // ------------------------------------------------------------------ gameplay
+
+  /** Returns {x,y,z} eye position standing on the island near the centre. */
+  spawnPoint() {
+    const c = this.center;
+    for (let r = 0; r < 26; r++) {
+      const x = Math.floor(c + 5 + r * 0.7);
+      const z = Math.floor(c + 5 + r * 0.7);
+      const top = this.tops.get(x + ',' + z);
+      if (top === undefined) continue;
+      if (this.blocks.has(this.key(x, top + 1, z))) continue;
+      const px = x + 0.5;
+      const pz = z + 0.5;
+      const dx = c - px;
+      const dz = c - pz;
+      return {
+        x: px,
+        y: top + 1 + EYE_HEIGHT,
+        z: pz,
+        yaw: Math.atan2(-dx, -dz),
+        pitch: -0.08,
+      };
     }
-    // Altar structure with Starbloom blocks
-    for (let x = half - 1; x <= half + 1; x++) {
-      for (let z = half - 1; z <= half + 1; z++) {
-        if (x >= 0 && x < this.size && z >= 0 && z < this.size) {
-          this.setBlock(x, 13, z, BLOCK_TYPES.starbloom);
-        }
-      }
-    }
+    return { x: c, y: 24, z: c + 8, yaw: 0, pitch: -0.3 };
   }
 
-  // Try to plant a seed at position (x, y, z) with seed type name
-  tryPlantSeed(x, y, z, seedTypeName) {
-    const block = this.getBlock(x, y, z);
-    if (block.type.id !== BLOCK_TYPES.soil.id) return false;
-
-    const seedInfo = SEED_TYPES[seedTypeName];
-    if (!seedInfo) return false;
-
-    // Plant the seed - replace soil with seedling at stage 0
-    this.setBlock(x, y, z, { type: BLOCK_TYPES.starbloom, stage: 0, seedType: seedTypeName });
-    return true;
+  isAltar(cell) {
+    const dx = cell.x + 0.5 - this.center;
+    const dz = cell.z + 0.5 - this.center;
+    return Math.hypot(dx, dz) <= 3.6 && cell.y >= this.altarY + 1;
   }
 
-  // Grow a seed one stage
-  growSeed(x, y, z) {
-    const k = this.key(x, y, z);
-    const seedData = this.blocks.get(k);
-    if (!seedData || !seedData.type.isSeed) return false;
+  /** Break / collect the block in `cell`. Returns 'seed' | 'block' | null. */
+  harvest(cell) {
+    const key = this.key(cell.x, cell.y, cell.z);
+    const b = this.blocks.get(key);
+    if (!b) return null;
 
-    seedData.stage++;
-    const seedInfo = SEED_TYPES[seedData.type.seedType || ''];
-    const stages = seedInfo ? seedInfo.stages : 3;
-    const isFinalStage = seedData.stage >= stages;
-
-    if (isFinalStage) {
-      // Grown block - replace with the grown type
-      const grownType = BLOCK_TYPES[seedInfo.growsTo] || BLOCK_TYPES.wood;
-      this.setBlock(x, y, z, { type: grownType });
-      // Play grow sound completed
-      this.playSound('grow');
-      return { type: grownType, grown: true };
+    if (b.loose) {
+      this.blocks.delete(key);
+      this.seedsFound++;
+      this.inventory.starbloom++;
+      this.dirty = true;
+      return 'seed';
     }
 
-    this.updateMesh(x, y, z);
-    this.playSound('grow');
-    return { stage: seedData.stage };
+    if (!b.type.solid) return null;
+    if (b.type === BLOCK_TYPES.bloomSeed || b.type === BLOCK_TYPES.starbloomSeed) return null;
+
+    this.blocks.delete(key);
+    this.growing.delete(key);
+    this.dirty = true;
+
+    const name = b.type.name;
+    if (name === 'wood') this.inventory.wood++;
+    else if (name === 'stone') this.inventory.stone++;
+    else if (name === 'crystal') this.inventory.crystal++;
+    else if (name === 'leaf') this.inventory.leaf++;
+    else if (name === 'starbloom') this.inventory.starbloom++;
+    return 'block';
   }
 
-  updateMesh(x, y, z) {
-    // Remove old mesh if exists
-    const oldKey = this.key(x, y, z);
-    const oldMesh = this.blockMeshes.get(oldKey);
-    if (oldMesh) {
-      this.scene.remove(oldMesh);
-      oldMesh.geometry.dispose();
-      oldMesh.material.dispose();
-      this.blockMeshes.delete(oldKey);
+  /** Plant a seed into the empty `cell` (which must sit on soil/grass). */
+  plant(cell) {
+    const existing = this.getBlock(cell.x, cell.y, cell.z);
+    if (existing.type !== BLOCK_TYPES.air) return null;
+
+    const below = this.getBlock(cell.x, cell.y - 1, cell.z);
+    const ground = below.type;
+    if (ground !== BLOCK_TYPES.soil && ground !== BLOCK_TYPES.grass && ground !== BLOCK_TYPES.starbloom) {
+      return null;
     }
 
-    const blockData = this.getBlock(x, y, z);
-    const blockType = blockData.type;
+    const key = this.key(cell.x, cell.y, cell.z);
 
-    if (blockType.id === BLOCK_TYPES.air.id) return;
-
-    // Create a simple cube for the block with proper coloring
-    // and stage-based visual progression for growing plants
-    const size = 1;
-    const geometry = new THREE.BoxGeometry(size, size, size);
-
-    // Colors based on block type and growth stage
-    const stageColors = {
-      // Seedling stages (dimmer gold)
-      1: new THREE.Color(0xFFD700).multiplyScalar(0.7),
-      2: new THREE.Color(0xFFD700).multiplyScalar(0.85),
-      // Full grown (normal color)
-      grown: new THREE.Color(0xFFD700),
-    };
-
-    // Colors based on block type
-    const typeColors = {
-      soil: new THREE.Color(0x8B6E3E),
-      grass: new THREE.Color(0x7CFC00),
-      wood: new THREE.Color(0xDEB887),
-      stone: new THREE.Color(0x708090),
-      crystal: new THREE.Color(0xB0C4DE),
-      leaf: new THREE.Color(0x228B22),
-      starbloom: new THREE.Color(0xFFD700),
-    };
-
-    let color;
-    if (blockType.name === 'starbloom' && blockData.stage > 0) {
-      // Use stage-based color for growing starbloom
-      color = stageColors[blockData.stage] || stageColors.grown;
-    } else {
-      color = typeColors[blockType.name] || new THREE.Color(0x7f7f7f);
-    }
-    const material = new THREE.MeshStandardMaterial({ color: color.value, flatShading: true });
-    const mesh = new THREE.Mesh(geometry, material);
-    mesh.position.set(x + 0.5, y + 0.5, z + 0.5);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    this.scene.add(mesh);
-    this.blockMeshes.set(oldKey, mesh);
-  }
-
-  // Harvest a grown block
-  harvestBlock(x, y, z) {
-    const k = this.key(x, y, z);
-    const blockData = this.blocks.get(k);
-    if (!blockData) return null;
-
-    const blockType = blockData.type;
-    // Remove the block
-    this.setBlock(x, y, z, BLOCK_TYPES.air);
-
-    // Add to inventory
-    if (blockType.id === BLOCK_TYPES.wood.id) inventory.wood = (inventory.wood || 0) + 1;
-    if (blockType.id === BLOCK_TYPES.stone.id) inventory.stone = (inventory.stone || 0) + 1;
-    if (blockType.id === BLOCK_TYPES.crystal.id) inventory.crystal = (inventory.crystal || 0) + 1;
-    if (blockType.id === BLOCK_TYPES.leaf.id) inventory.leaf = (inventory.leaf || 0) + 1;
-    if (blockType.id === BLOCK_TYPES.starbloom.id) {
-      inventory.starbloom = (inventory.starbloom || 0) + 1;
-      seedsFound++;
-      this.playSound('harvest');
+    if (this.isAltar(cell) && this.inventory.starbloom > 0) {
+      this.inventory.starbloom--;
+      this.seedsPlanted++;
+      this.blocks.set(key, {
+        type: BLOCK_TYPES.starbloomSeed,
+        stage: 0,
+        t: 0,
+        grownTo: BLOCK_TYPES.starbloom,
+        growTime: 3.4,
+      });
+      this.growing.add(key);
+      this.dirty = true;
+      return 'starbloom';
     }
 
-    return { type: blockType.name, id: blockType.id };
-  }
-
-  // Check if position is solid for collision
-  isSolid(x, y, z) {
-    const block = this.getBlock(x, y, z);
-    return block.solid;
-  }
-
-  // Place a block from inventory at position
-  placeBlock(x, y, z, blockTypeName) {
-    const blockType = BLOCK_TYPES[blockTypeName];
-    if (!blockType) return false;
-
-    // Check target position is air
-    const target = this.getBlock(x, y, z);
-    if (target.type.id !== BLOCK_TYPES.air.id) return false;
-
-    this.setBlock(x, y, z, blockType);
-    // Remove from inventory
-    if (blockTypeName === 'wood') inventory.wood = Math.max(0, (inventory.wood || 0) - 1);
-    if (blockTypeName === 'stone') inventory.stone = Math.max(0, (inventory.stone || 0) - 1);
-    if (blockTypeName === 'crystal') inventory.crystal = Math.max(0, (inventory.crystal || 0) - 1);
-    if (blockTypeName === 'leaf') inventory.leaf = Math.max(0, (inventory.leaf || 0) - 1);
-    if (blockTypeName === 'starbloom') inventory.starbloom = Math.max(0, (inventory.starbloom || 0) - 1);
-
-    return true;
-  }
-
-  // Reset the world (for restart)
-  reset() {
-    // Clear all block meshes
-    this.blockMeshes.forEach((mesh, key) => {
-      this.scene.remove(mesh);
-      mesh.geometry.dispose();
-      mesh.material.dispose();
+    const choices = [BLOCK_TYPES.wood, BLOCK_TYPES.leaf, BLOCK_TYPES.stone, BLOCK_TYPES.crystal];
+    const grownTo = choices[Math.floor(Math.random() * choices.length)];
+    this.blocks.set(key, {
+      type: BLOCK_TYPES.bloomSeed,
+      stage: 0,
+      t: 0,
+      grownTo,
+      growTime: 2.2,
     });
-    this.blockMeshes.clear();
-    this.blocks.clear();
-    this.grid = {};
+    this.growing.add(key);
+    this.dirty = true;
+    return 'bloom';
+  }
 
-    // Regenerate
+  update(dt) {
+    for (const key of [...this.growing]) {
+      const b = this.blocks.get(key);
+      if (!b) { this.growing.delete(key); continue; }
+
+      b.t += dt;
+      const stage = Math.min(3, Math.floor((b.t / b.growTime) * 3));
+      if (stage !== b.stage) {
+        b.stage = stage;
+        this.dirty = true;
+      }
+
+      if (b.t >= b.growTime) {
+        this.growing.delete(key);
+        this.blocks.set(key, { type: b.grownTo || BLOCK_TYPES.leaf });
+        this.dirty = true;
+      }
+    }
+
+    if (this.dirty) {
+      this.dirty = false;
+      this.rebuild();
+    }
+  }
+
+  reset() {
+    if (this.mesh) {
+      this.group.remove(this.mesh);
+      this.mesh.geometry.dispose();
+      this.mesh = null;
+    }
     this.generateIsland();
-    seedsFound = 0;
-    seedsPlanted = 0;
-    inventory = { wood: 0, stone: 0, crystal: 0, leaf: 0, starbloom: 0 };
+    this.dirty = false;
+    this.rebuild();
+  }
+
+  // ------------------------------------------------------------------ rendering
+
+  isOpaque(x, y, z) {
+    const b = this.blocks.get(this.key(x, y, z));
+    return !!b && b.type.solid === true && b.stage === undefined;
+  }
+
+  colorFor(b) {
+    if (b.loose) return 0xffe066;
+    if (b.grownTo && b.stage < 3) {
+      const sprout = new THREE.Color(0xb6e86a);
+      const target = new THREE.Color(b.grownTo.color);
+      return sprout.clone().lerp(target, b.stage / 3).getHex();
+    }
+    return b.type.color;
+  }
+
+  rebuild() {
+    const positions = [];
+    const colors = [];
+    const tmp = new THREE.Color();
+
+    for (const [key, b] of this.blocks) {
+      const parts = key.split(',');
+      const x = +parts[0];
+      const y = +parts[1];
+      const z = +parts[2];
+
+      let x0 = x, x1 = x + 1, y0 = y, y1 = y + 1, z0 = z, z1 = z + 1;
+
+      if (b.loose) {
+        const s = 0.42;
+        const cx = x + 0.5, cz = z + 0.5;
+        x0 = cx - s / 2; x1 = cx + s / 2;
+        z0 = cz - s / 2; z1 = cz + s / 2;
+        y0 = y + 0.08; y1 = y + 0.08 + s;
+      } else if (b.stage !== undefined && b.stage < 3) {
+        const s = 0.34 + b.stage * 0.2;
+        const h = 0.35 + b.stage * 0.3;
+        const cx = x + 0.5, cz = z + 0.5;
+        x0 = cx - s / 2; x1 = cx + s / 2;
+        z0 = cz - s / 2; z1 = cz + s / 2;
+        y0 = y + 0.02; y1 = y + h;
+      }
+
+      tmp.setHex(this.colorFor(b));
+      const growing = b.loose || (b.stage !== undefined && b.stage < 3);
+
+      for (const f of FACES) {
+        if (growing) {
+          if (f.dir[1] === -1 && this.isOpaque(x, y - 1, z)) continue;
+        } else if (this.isOpaque(x + f.dir[0], y + f.dir[1], z + f.dir[2])) {
+          continue;
+        }
+
+        const q = f.v.map(([vx, vy, vz]) => [
+          vx ? x1 : x0,
+          vy ? y1 : y0,
+          vz ? z1 : z0,
+        ]);
+        const order = [0, 1, 2, 0, 2, 3];
+        for (const i of order) {
+          positions.push(q[i][0], q[i][1], q[i][2]);
+          colors.push(tmp.r * f.shade, tmp.g * f.shade, tmp.b * f.shade);
+        }
+      }
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geometry.computeVertexNormals();
+    geometry.computeBoundingSphere();
+
+    if (this.mesh) {
+      this.mesh.geometry.dispose();
+      this.mesh.geometry = geometry;
+    } else {
+      this.mesh = new THREE.Mesh(geometry, this.material);
+      this.mesh.castShadow = true;
+      this.mesh.receiveShadow = true;
+      this.group.add(this.mesh);
+    }
   }
 }
 
-// Block type definitions
-const BLOCK_TYPES = {
-  air: { id: 0, name: 'air', solid: false, collidable: false, growable: false, placeable: true },
-  soil: { id: 1, name: 'soil', solid: true, collidable: false, growable: true, plantable: true, placeable: true },
-  grass: { id: 2, name: 'grass', solid: true, collidable: false, growable: false, placeable: true },
-  wood: { id: 3, name: 'wood', solid: true, collidable: true, growable: false, placeable: true },
-  stone: { id: 4, name: 'stone', solid: true, collidable: true, growable: false, placeable: true },
-  crystal: { id: 5, name: 'crystal', solid: true, collidable: true, growable: false, placeable: true },
-  leaf: { id: 6, name: 'leaf', solid: true, collidable: false, growable: false, placeable: true },
-  starbloom: { id: 7, name: 'starbloom', solid: true, collidable: true, growable: false, placeable: true, isSeed: true, growStage: 0 },
-};
-
-// Seed types and their growth properties
-const SEED_TYPES = {
-  acorn: { name: 'acorn', growsTo: 'wood', stages: 3, color: '#8B4513' },
-  stone_seed: { name: 'stone_seed', growsTo: 'stone', stages: 3, color: '#708090' },
-  crystal_seed: { name: 'crystal_seed', growsTo: 'crystal', stages: 3, color: '#b0c4de' },
-  leaf_seed: { name: 'leaf_seed', growsTo: 'leaf', stages: 3, color: '#228B22' },
-  starbloom_seed: { name: 'starbloom_seed', growsTo: 'starbloom', stages: 4, color: '#ffd700' },
-};
+export { EYE_HEIGHT };

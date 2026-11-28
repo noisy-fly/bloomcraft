@@ -1,175 +1,226 @@
-import * as THREE from 'three';
+import THREE from 'three';
 import { World } from './world.js';
 import { Input } from './input.js';
 
-const WORLD_SIZE = 64;
-const SEA_LEVEL = 8;
+const clock = new THREE.Clock();
+const WIN_PLANTS = 6;
 
-let world;
-let input;
 let renderer;
 let scene;
 let camera;
-let clock = new THREE.Clock();
+let world;
+let input;
 
-let gameState = 'title'; // title, playing, paused, gameover, resting
-let seedsFound = 0;
-let seedsPlanted = 0;
-let inventory = { wood: 0, stone: 0, crystal: 0, leaf: 0, starbloom: 0 };
-let failTimer = 0;
-const FAIL_DELAY = 3000; // seconds to wait before restart after falling
+let state = 'title'; // title | playing | falling | won
+let fallTime = 0;
+let titleAngle = 0;
+
+const $ = (id) => document.getElementById(id);
 
 function init() {
-  const canvas = document.getElementById('game');
-  renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  const canvas = $('game');
+
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.setSize(window.innerWidth, window.innerHeight);
-  renderer.setPixelRatio(window.devicePixelRatio);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x87CEEB);
-  scene.fog = new THREE.Fog(0x87CEEB, 20, 60); // atmospheric fog
+  scene.background = new THREE.Color(0x8fd0ff);
+  scene.fog = new THREE.Fog(0x8fd0ff, 60, 140);
 
-  // Add ambient lighting
-  const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
-  scene.add(ambientLight);
+  scene.add(new THREE.HemisphereLight(0xd8efff, 0x4c6b3c, 1.0));
 
-  // Add directional light (sun) with shadows
-  const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
-  dirLight.position.set(10, 20, 10);
-  dirLight.castShadow = true;
-  dirLight.shadow.mapSize.width = 1024;
-  dirLight.shadow.mapSize.height = 1024;
-  dirLight.shadow.bias = -0.0001;
-  scene.add(dirLight);
+  const sun = new THREE.DirectionalLight(0xfff2d0, 2.0);
+  sun.position.set(42, 70, 26);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  sun.shadow.camera.left = -60;
+  sun.shadow.camera.right = 60;
+  sun.shadow.camera.top = 60;
+  sun.shadow.camera.bottom = -60;
+  sun.shadow.camera.near = 1;
+  sun.shadow.camera.far = 200;
+  sun.shadow.bias = -0.0008;
+  sun.shadow.camera.updateProjectionMatrix();
+  scene.add(sun);
+  scene.add(sun.target);
 
-  // Create a ground plane for shadow reception
-  const groundGeo = new THREE.PlaneGeometry(100, 100);
-  const groundMat = new THREE.MeshStandardMaterial({ color: 0x555555, transparent: true, opacity: 0.001 });
-  const groundMesh = new THREE.Mesh(groundGeo, groundMat);
-  groundMesh.rotation.x = -Math.PI / 2;
-  groundMesh.receiveShadow = true;
-  scene.add(groundMesh);
+  camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 400);
 
-  camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-  camera.position.set(8, 4, 8);
+  world = new World(scene, 8);
 
-  world = new World(scene, SEA_LEVEL);
-  world.generateIsland();
+  const spawn = world.spawnPoint();
+  camera.position.set(spawn.x, spawn.y, spawn.z);
 
-  input = new Input(camera, renderer.domElement);
+  input = new Input(camera, canvas, world);
+  input.yaw = spawn.yaw;
+  input.pitch = spawn.pitch;
+  input.applyRotation();
 
-  // UI elements
-  const startBtn = document.getElementById('startBtn');
-  const restartBtn = document.getElementById('restartBtn');
-  const seedsPanel = document.getElementById('seedsPanel');
-  const goalPanel = document.getElementById('goalPanel');
-  const inventoryPanel = document.getElementById('inventoryPanel');
-  const titleScreen = document.getElementById('title');
-  const uiOverlay = document.getElementById('ui');
-  const failOverlay = document.getElementById('failOverlay');
+  // The island is visible immediately: the camera sits on it from frame one,
+  // and the title screen renders on top of the live scene.
+  frameTitleCamera(0);
 
-  // Start button
-  startBtn.addEventListener('click', () => {
-    document.getElementById('title').style.display = 'none';
-    gameState = 'playing';
-    failTimer = 0;
+  $('startBtn').addEventListener('click', startGame);
+  $('restartBtn').addEventListener('click', () => {
+    resetWorld();
+    startGame();
+  });
+  $('winRestartBtn').addEventListener('click', () => {
+    resetWorld();
+    startGame();
   });
 
-  // Restart button (from fail state)
-  restartBtn.addEventListener('click', () => {
-    gameState = 'title';
-    document.getElementById('title').style.display = 'block';
-    document.getElementById('failOverlay').style.display = 'none';
-    seedsFound = 0;
-    seedsPlanted = 0;
-    inventory = { wood: 0, stone: 0, crystal: 0, leaf: 0, starbloom: 0 };
-    world.reset();
-  });
+  input.onRestart = () => {
+    resetWorld();
+    startGame();
+  };
 
-  // Fail overlay timeout
-  setInterval(() => {
-    if (gameState === 'playing' && failTimer > 0) {
-      failTimer -= 50;
-      if (failTimer <= 0) {
-        // Player is still falling - trigger restart
-        gameState = 'title';
-        document.getElementById('title').style.display = 'block';
-        document.getElementById('failOverlay').style.display = 'none';
-        seedsFound = 0;
-        seedsPlanted = 0;
-        inventory = { wood: 0, stone: 0, crystal: 0, leaf: 0, starbloom: 0 };
-        world.reset();
-      }
+  window.addEventListener('resize', onResize);
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Escape' && state === 'playing') {
+      // release the mouse so the player can interact with the page again
+      if (document.exitPointerLock) document.exitPointerLock();
     }
-  }, 50);
+  });
 
-  function updateHUD() {
-    seedsPanel.textContent = `Seeds found: ${seedsFound} / 6 | Seeds planted: ${seedsPlanted}`;
-    goalPanel.textContent = seedsFound >= 6 ? 'Goal: Plant Starbloom seeds on the summit altar' : 'Goal: Collect 6 Starbloom seeds';
+  updateHUD();
+  animate();
+}
 
-    // Update inventory display
-    inventoryPanel.innerHTML = '';
-    for (const [type, count] of Object.entries(inventory)) {
-      const slot = document.createElement('div');
-      slot.className = 'inv-slot';
-      slot.textContent = count > 0 ? type[0].toUpperCase() : '';
-      slot.title = `${type}: ${count}`;
-      inventoryPanel.appendChild(slot);
+function onResize() {
+  if (!renderer || !camera) return;
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function frameTitleCamera(dt) {
+  titleAngle += dt * 0.12;
+  const c = world.center;
+  camera.position.set(c + Math.sin(titleAngle) * 30, 25, c + Math.cos(titleAngle) * 30);
+  camera.lookAt(c, 12, c);
+}
+
+function startGame() {
+  input.unlockAudio();
+  $('title').classList.add('hidden');
+  $('failOverlay').classList.add('hidden');
+  $('winOverlay').classList.add('hidden');
+  $('hud').classList.remove('hidden');
+  $('controls').classList.remove('hidden');
+  $('crosshair').classList.remove('hidden');
+
+  const spawn = world.spawnPoint();
+  camera.position.set(spawn.x, spawn.y, spawn.z);
+  input.yaw = spawn.yaw;
+  input.pitch = spawn.pitch;
+  input.velY = 0;
+  input.onGround = false;
+  input.applyRotation();
+  input.enabled = true;
+
+  fallTime = 0;
+  state = 'playing';
+
+  const canvas = $('game');
+  if (canvas.requestPointerLock) {
+    try {
+      const p = canvas.requestPointerLock();
+      if (p && typeof p.catch === 'function') p.catch(() => { input.lockFailed = true; });
+    } catch {
+      input.lockFailed = true;
     }
   }
+}
 
-  // Win condition check
-  setInterval(() => {
-    if (seedsFound >= 6 && seedsPlanted >= 6) {
-      alert('You win! You planted all 6 Starbloom seeds on the altar.');
-      gameState = 'title';
-      document.getElementById('title').style.display = 'block';
-      seedsFound = 0;
-      seedsPlanted = 0;
-      inventory = { wood: 0, stone: 0, crystal: 0, leaf: 0, starbloom: 0 };
-      updateHUD();
-      world.reset();
-    }
-  }, 500);
+function resetWorld() {
+  world.reset();
+  $('failOverlay').classList.add('hidden');
+  $('winOverlay').classList.add('hidden');
+  updateHUD();
+}
 
-  // Fall detection - check if player fell below the island
-  setInterval(() => {
-    if (gameState === 'playing') {
-      const playerBottom = camera.position.y - 1.6;
-      // If player fell below ground level (sea level is ~8, island is at y=6-11)
-      // and there's no solid block underneath
-      if (playerBottom < 2 && !world.isSolid(Math.floor(camera.position.x), Math.floor(playerBottom), Math.floor(camera.position.z))) {
-        failTimer = FAIL_DELAY;
-        gameState = 'falling';
-        document.getElementById('ui').style.display = 'none';
-        document.getElementById('failOverlay').style.display = 'block';
-        // Sound: indicate fall
-        input.playSound('harvest'); // reuse a sound slot
-      }
-    }
-  }, 100);
+function showFail() {
+  state = 'falling';
+  fallTime = 0;
+  input.enabled = false;
+  if (document.exitPointerLock) document.exitPointerLock();
+  $('failOverlay').classList.remove('hidden');
+  $('hud').classList.add('hidden');
+  $('controls').classList.add('hidden');
+  $('crosshair').classList.add('hidden');
+  input.playSound('fall');
+}
 
-  animate();
+function showWin() {
+  state = 'won';
+  input.enabled = false;
+  if (document.exitPointerLock) document.exitPointerLock();
+  $('winOverlay').classList.remove('hidden');
+  $('hud').classList.add('hidden');
+  $('controls').classList.add('hidden');
+  $('crosshair').classList.add('hidden');
+  input.playSound('win');
+}
+
+function updateHUD() {
+  $('seedsPanel').textContent = `Starbloom seeds: ${world.seedsFound} / 6`;
+  $('plantedPanel').textContent = `Planted on the altar: ${world.seedsPlanted} / 6`;
+  $('goalPanel').textContent =
+    world.seedsFound >= 6 && world.seedsPlanted < 6
+      ? 'Goal: plant the Starbloom seeds on the summit altar'
+      : 'Goal: collect the 6 hidden Starbloom seeds';
+
+  const inv = $('inventoryPanel');
+  const counts = [
+    ['W', world.inventory.wood],
+    ['S', world.inventory.stone],
+    ['C', world.inventory.crystal],
+    ['L', world.inventory.leaf],
+    ['★', world.inventory.starbloom],
+  ];
+  inv.innerHTML = '';
+  for (const [label, count] of counts) {
+    const slot = document.createElement('div');
+    slot.className = 'inv-slot';
+    slot.textContent = count > 0 ? `${label}${count}` : '';
+    inv.appendChild(slot);
+  }
 }
 
 function animate() {
   requestAnimationFrame(animate);
 
-  const delta = clock.getDelta();
-  if (gameState === 'playing') {
-    world.update(delta);
-    input.update(delta);
-  } else if (gameState === 'falling') {
-    // During fall state, continue rendering but no game logic
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  if (state === 'title') {
+    frameTitleCamera(dt);
+    world.update(dt);
+  } else if (state === 'playing') {
+    input.update(dt);
+    world.update(dt);
+    updateHUD();
+
+    // The camera is the eye; falling well below the island means a wipe-out.
+    if (camera.position.y < -4) showFail();
+
+    if (world.seedsPlanted >= WIN_PLANTS) showWin();
+  } else if (state === 'falling') {
+    fallTime += dt;
+    world.update(dt);
+    if (fallTime > 2.2) {
+      resetWorld();
+      startGame();
+    }
+  } else {
+    world.update(dt);
   }
 
   renderer.render(scene, camera);
 }
 
-window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-});
+init();

@@ -1,206 +1,266 @@
-export class Input {
-  constructor(camera, domElement) {
-    this.camera = camera;
-    this.domElement = domElement;
-    this.keys = { w: false, a: false, s: false, d: false, space: false };
-    this.mouse = { x: 0, y: 0, yaw: 0, pitch: 0 };
-    this.break = false;
-    this.place = false;
-    this.hoveredBlock = null;
-    this.canJump = true;
+import THREE from 'three';
+import { EYE_HEIGHT } from './world.js';
 
-    this.initEventListeners();
+const PLAYER_RADIUS = 0.32;
+const BODY_HEIGHT = 1.8;
+const WALK_SPEED = 5.2;
+const JUMP_SPEED = 7.4;
+const GRAVITY = 24;
+
+const SOUNDS = {
+  plant:  { freq: 440, type: 'sine',     dur: 0.16 },
+  grow:   { freq: 392, type: 'triangle', dur: 0.14 },
+  harvest:{ freq: 523, type: 'square',   dur: 0.1 },
+  collect:{ freq: 660, type: 'sine',     dur: 0.18 },
+  place:  { freq: 349, type: 'sine',     dur: 0.12 },
+  win:    { freq: 784, type: 'sine',     dur: 0.5 },
+  fall:   { freq: 180, type: 'sawtooth', dur: 0.35 },
+};
+
+export class Input {
+  constructor(camera, domElement, world) {
+    this.camera = camera;
+    this.dom = domElement;
+    this.world = world;
+
+    this.keys = new Set();
+    this.yaw = 0;
+    this.pitch = 0;
+    this.velY = 0;
+    this.onGround = false;
+    this.enabled = false;
+
+    this.lockFailed = false;
+    this.dragging = false;
+    this.lastX = 0;
+    this.lastY = 0;
+
+    this.raycaster = new THREE.Raycaster();
+    this.raycaster.far = 8;
+
+    this.audioCtx = null;
+    this.onRestart = null;
+
+    camera.rotation.order = 'YXZ';
+    this.bind();
   }
 
-  initEventListeners() {
-    const element = this.domElement;
+  applyRotation() {
+    this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
+  }
 
-    // Mouse move - look around (first-person mouse delta)
-    element.addEventListener('mousemove', (event) => {
-      const rect = element.getBoundingClientRect();
-      const x = event.clientX - rect.left - rect.width / 2;
-      const y = event.clientY - rect.top - rect.height / 2;
+  bind() {
+    const dom = this.dom;
 
-      this.mouse.x = x / (rect.width / 2);
-      this.mouse.y = y / (rect.height / 2);
-
-      // Rotate camera based on mouse movement (first-person)
-      const sensitivity = 0.005;
-      this.camera.rotation.y -= this.mouse.x * sensitivity;
-      this.camera.rotation.x -= this.mouse.y * sensitivity;
-      this.camera.rotation.x = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, this.camera.rotation.x));
+    document.addEventListener('pointerlockchange', () => {
+      if (document.pointerLockElement === dom) this.lockFailed = false;
     });
 
-    // Mouse click - break or place
-    element.addEventListener('click', (event) => {
-      const hit = this.raycastFromMouse(event.clientX, event.clientY);
-      if (!hit) return;
+    dom.addEventListener('contextmenu', (e) => e.preventDefault());
 
-      const { position, faceNormal } = hit;
+    dom.addEventListener('mousedown', (e) => {
+      if (!this.enabled) return;
+      e.preventDefault();
+      this.unlockAudio();
 
-      if (this.break) {
-        // Break block
-        world.harvestBlock(position.x, position.y, position.z);
-        // Sound: harvest
-        this.playSound('harvest');
-      } else if (this.place) {
-        // Place block from inventory
-        const blockType = this.getBlockToPlace();
-        if (blockType && world.placeBlock(position.x, position.y, position.z, blockType)) {
-          // Sound: place
-          this.playSound('place');
+      const locked = document.pointerLockElement === dom;
+      if (!locked && !this.lockFailed) {
+        // Pointer lock needs a user gesture; this click supplies it.
+        this.dragging = true;
+        this.lastX = e.clientX;
+        this.lastY = e.clientY;
+        try {
+          const p = dom.requestPointerLock();
+          if (p && typeof p.catch === 'function') p.catch(() => { this.lockFailed = true; });
+        } catch {
+          this.lockFailed = true;
+        }
+        return;
+      }
+
+      this.interact(e.button);
+    });
+
+    dom.addEventListener('mouseup', () => { this.dragging = false; });
+    window.addEventListener('blur', () => { this.keys.clear(); this.dragging = false; });
+
+    document.addEventListener('mousemove', (e) => {
+      if (!this.enabled) return;
+      const locked = document.pointerLockElement === dom;
+      if (!locked && !this.dragging) return;
+
+      const dx = locked ? e.movementX : e.clientX - this.lastX;
+      const dy = locked ? e.movementY : e.clientY - this.lastY;
+      this.lastX = e.clientX;
+      this.lastY = e.clientY;
+
+      this.look(dx, dy);
+    });
+
+    window.addEventListener('keydown', (e) => {
+      this.keys.add(e.code);
+      if (e.code === 'Space') e.preventDefault();
+      if (e.code === 'KeyR' && this.enabled) {
+        if (this.onRestart) this.onRestart();
+      }
+    });
+    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
+  }
+
+  look(dx, dy) {
+    const sensitivity = 0.0025;
+    this.yaw -= dx * sensitivity;
+    this.pitch -= dy * sensitivity;
+    this.pitch = Math.max(-1.5, Math.min(1.5, this.pitch));
+    this.applyRotation();
+  }
+
+  // --------------------------------------------------------------- interaction
+
+  raycast() {
+    this.raycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
+    if (!this.world.mesh) return null;
+
+    const hits = this.raycaster.intersectObject(this.world.mesh, false);
+    if (!hits.length) return null;
+
+    const hit = hits[0];
+    const normal = hit.face ? hit.face.normal.clone() : new THREE.Vector3(0, 1, 0);
+    const point = hit.point.clone().addScaledVector(normal, -0.02);
+
+    return {
+      cell: { x: Math.floor(point.x), y: Math.floor(point.y), z: Math.floor(point.z) },
+      normal,
+      distance: hit.distance,
+    };
+  }
+
+  interact(button) {
+    const hit = this.raycast();
+    if (!hit) return;
+
+    if (button === 0) {
+      const result = this.world.harvest(hit.cell);
+      if (result === 'seed') this.playSound('collect');
+      else if (result === 'block') this.playSound('harvest');
+    } else if (button === 2) {
+      const target = {
+        x: hit.cell.x + hit.normal.x,
+        y: hit.cell.y + hit.normal.y,
+        z: hit.cell.z + hit.normal.z,
+      };
+      const result = this.world.plant(target);
+      if (result === 'starbloom') this.playSound('plant');
+      else if (result === 'bloom') this.playSound('grow');
+    }
+  }
+
+  // ------------------------------------------------------------------ movement
+
+  collides(px, py, pz) {
+    const r = PLAYER_RADIUS;
+    const minX = Math.floor(px - r);
+    const maxX = Math.floor(px + r);
+    const minY = Math.floor(py - EYE_HEIGHT + 0.001);
+    const maxY = Math.floor(py + (BODY_HEIGHT - EYE_HEIGHT) - 0.001);
+    const minZ = Math.floor(pz - r);
+    const maxZ = Math.floor(pz + r);
+
+    for (let x = minX; x <= maxX; x++) {
+      for (let y = minY; y <= maxY; y++) {
+        for (let z = minZ; z <= maxZ; z++) {
+          if (this.world.isSolid(x, y, z)) return true;
         }
       }
-    });
+    }
+    return false;
+  }
 
-    // Keyboard
-    window.addEventListener('keydown', (event) => {
-      if (event.key === 'w') this.keys.w = true;
-      if (event.key === 'a') this.keys.a = true;
-      if (event.key === 's') this.keys.s = true;
-      if (event.key === 'd') this.keys.d = true;
-      if (event.key === ' ') {
-        this.keys.space = true;
-        this.tryJump();
+  update(dt) {
+    const pos = this.camera.position;
+
+    let forward = 0;
+    let strafe = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) forward += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) forward -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) strafe += 1;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) strafe -= 1;
+
+    const sin = Math.sin(this.yaw);
+    const cos = Math.cos(this.yaw);
+    let dx = -sin * forward + cos * strafe;
+    let dz = -cos * forward - sin * strafe;
+    const len = Math.hypot(dx, dz);
+    if (len > 0) { dx /= len; dz /= len; }
+
+    const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') ? 1.75 : 1;
+    const step = WALK_SPEED * sprint * dt;
+
+    if (dx !== 0 || dz !== 0) {
+      const nx = pos.x + dx * step;
+      const nz = pos.z + dz * step;
+      if (!this.collides(nx, pos.y, nz)) {
+        pos.x = nx;
+        pos.z = nz;
+      } else {
+        if (!this.collides(nx, pos.y, pos.z)) pos.x = nx;
+        if (!this.collides(pos.x, pos.y, nz)) pos.z = nz;
       }
-      if (event.key === 'Escape') {
-        const ui = document.getElementById('ui');
-        ui.style.display = ui.style.display === 'none' ? 'block' : 'none';
+    }
+
+    if (this.onGround && (this.keys.has('Space'))) {
+      this.velY = JUMP_SPEED;
+      this.onGround = false;
+    }
+
+    this.velY -= GRAVITY * dt;
+    const ny = pos.y + this.velY * dt;
+
+    if (this.collides(pos.x, ny, pos.z)) {
+      if (this.velY < 0) this.onGround = true;
+      this.velY = 0;
+    } else {
+      pos.y = ny;
+      this.onGround = false;
+    }
+  }
+
+  // ------------------------------------------------------------------- audio
+
+  unlockAudio() {
+    if (!this.audioCtx) {
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (Ctx) this.audioCtx = new Ctx();
+      } catch {
+        this.audioCtx = null;
       }
-    });
-
-    window.addEventListener('keyup', (event) => {
-      if (event.key === 'w') this.keys.w = false;
-      if (event.key === 'a') this.keys.a = false;
-      if (event.key === 's') this.keys.s = false;
-      if (event.key === 'd') this.keys.d = false;
-      if (event.key === ' ') {
-        this.keys.space = false;
-        this.canJump = true;
-      }
-    });
-  }
-
-  tryJump() {
-    // Simple ground check
-    const bottomY = this.camera.position.y - 1.6;
-    if (bottomY <= 2 && this.canJump) {
-      this.camera.position.y += 2;
-      this.canJump = false;
+    }
+    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      this.audioCtx.resume().catch(() => {});
     }
   }
 
-  raycastFromMouse(clientX, clientY) {
-    const rect = this.domElement.getBoundingClientRect();
-    const x = (clientX - rect.left) / rect.width * 2 - 1;
-    const y = -(clientY - rect.top) / rect.height * 2 + 1;
+  playSound(name) {
+    if (!this.audioCtx) this.unlockAudio();
+    const ctx = this.audioCtx;
+    if (!ctx) return;
 
-    const raycaster = new THREE.Raycaster();
-    raycaster.setFromCamera(new THREE.Vector2(x, y), this.camera);
-
-    const intersects = raycaster.intersectObjects(this.scene.children, true);
-    if (intersects.length > 0) {
-      const hit = intersects[0];
-      this.hoveredBlock = hit.object;
-
-      return {
-        position: hit.point,
-        faceNormal: hit.face.normal,
-        distance: hit.distance,
-        object: hit.object
-      };
-    }
-    this.hoveredBlock = null;
-    return null;
-  }
-
-  getBlockToPlace() {
-    // Return first available block type from inventory
-    if (inventory.wood > 0) return 'wood';
-    if (inventory.stone > 0) return 'stone';
-    if (inventory.crystal > 0) return 'crystal';
-    if (inventory.leaf > 0) return 'leaf';
-    if (inventory.starbloom > 0) return 'starbloom';
-    return null;
-  }
-
-  update(delta) {
-    // Handle keyboard movement - first-person FPS style
-    const speed = delta * 5;
-
-    // Calculate movement direction based on camera rotation
-    const moveX = (this.keys.d ? 1 : 0) + (this.keys.a ? -1 : 0);
-    const moveZ = (this.keys.s ? 1 : 0) + (this.keys.w ? -1 : 0);
-
-    // Apply movement relative to camera rotation
-    if (moveX !== 0 || moveZ !== 0) {
-      const angle = this.camera.rotation.y;
-      const cos = Math.cos(angle);
-      const sin = Math.sin(angle);
-
-      this.camera.position.x += (moveX * cos - moveZ * sin) * speed;
-      this.camera.position.z += (moveX * sin + moveZ * cos) * speed;
-    }
-
-    if (this.keys.space && this.canJump) {
-      this.camera.position.y += 2;
-      this.canJump = false;
-    }
-
-    // Auto-stop falling when on ground
-    const bottomY = this.camera.position.y - 1.6;
-    if (bottomY <= 2) {
-      this.camera.position.y = bottomY + 1.6;
-      this.canJump = true;
-    }
-  }
-
-  isPlayerInHole() {
-    const underY = this.camera.position.y - 1.8;
-    const underBlock = world.getBlock(Math.floor(this.camera.position.x), Math.floor(underY), Math.floor(this.camera.position.z));
-    return underBlock.type.id <= 1; // air or soil
-  }
-
-  playSound(type) {
-    // Create WebAudio bleep in the canvas context
+    const sound = SOUNDS[name] || SOUNDS.plant;
     try {
-      const ctx = (renderer.domElement.context || window.AudioContext || window.webkitAudioContext);
-      if (!ctx) return;
-
-      const oscillator = ctx.createOscillator();
-      const gainNode = ctx.createGain();
-
-      oscillator.type = this.getOscillatorType(type);
-      oscillator.frequency.value = this.getFrequency(type);
-      oscillator.connect(gainNode).connect(ctx.destination);
-      oscillator.start();
-
-      gainNode.gain.setTargetAtTime(0.1, 0, 0.05);
-      gainNode.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.1);
-    } catch (e) {
-      // WebAudio not available, silently skip
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = sound.type;
+      osc.frequency.setValueAtTime(sound.freq, now);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.12, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + sound.dur);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + sound.dur + 0.02);
+    } catch {
+      // audio is a nicety; never let it break the game
     }
-  }
-
-  getOscillatorType(type) {
-    const types = {
-      plant: 'sine',
-      grow: 'triangle',
-      harvest: 'square',
-      place: 'sine',
-      win: 'sine'
-    };
-    return types[type] || 'sine';
-  }
-
-  getFrequency(type) {
-    const freqs = {
-      plant: 440,
-      grow: 392,
-      harvest: 523,
-      place: 349,
-      win: 523
-    };
-    return freqs[type] || 440;
   }
 }
