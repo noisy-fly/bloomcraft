@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloomcraft</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #87CEEB; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #ui { position: absolute; inset: 0; pointer-events: none; color: white; font-family: sans-serif; }
+  #title { text-align: center; padding: 2rem; }
+  #title h1 { font-size: 3rem; margin: 0.5rem 0; }
+  #title p { font-size: 1.2rem; margin: 0.5rem 0; }
+  #hud { position: fixed; top: 1rem; left: 1rem; right: 1rem; display: flex; justify-content: space-between; align-items: flex-start; pointer-events: none; }
+  #hud .panel { background: rgba(0,0,0,0.5); padding: 0.5rem 1rem; border-radius: 4px; }
+  #hud .seeds { font-size: 0.9rem; }
+  #hud .goal { font-size: 0.8rem; color: #ffd700; }
+  #hud .inventory { margin-top: 0.5rem; display: flex; gap: 0.2rem; }
+  #hud .inv-slot { width: 24px; height: 24px; background: #555; border-radius: 3px; flex-shrink: 0; }
+  #controls { position: fixed; bottom: 1rem; left: 1rem; right: 1rem; display: flex; justify-content: space-between; pointer-events: none; }
+  #controls div { background: rgba(0,0,0,0.5); padding: 0.5rem; border-radius: 4px; }
+  #controls .keys { font-size: 0.8rem; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Bloomcraft: plant seeds, grow blocks, collect Starbloom"></canvas>
+<div id="ui">
+  <div id="title">
+    <h1>Bloomcraft</h1>
+    <p>Plant seeds → grow blocks → build your floating garden</p>
+    <p>Find 6 Starbloom seeds on the island, plant them on the summit altar to win</p>
+    <button id="startBtn">Start</button>
+    <button id="restartBtn" style="margin-top: 1rem; display: none; padding: 0.5rem 1rem;">Restart</button>
+  </div>
+  <div id="hud">
+    <div class="panel seeds" id="seedsPanel">Seeds found: 0 / 6 | Seeds planted: 0</div>
+    <div class="panel goal" id="goalPanel">Goal: Collect 6 Starbloom seeds</div>
+    <div class="panel inventory" id="inventoryPanel"></div>
+  </div>
+  <div id="controls">
+    <div class="keys">WASD: move | Space: jump | Mouse: look / break / place</div>
+    <div class="keys">Esc: pause | R: restart</div>
+  </div>
+</div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.min.js"
+  }
+}
+</script>
+
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
